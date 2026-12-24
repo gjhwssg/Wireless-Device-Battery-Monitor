@@ -228,6 +228,17 @@ pub fn poll(ctx: &mut PollContext) {
                 m.remove(&(vid, pid));
             }
         }
+        // The ATK X1 Ultimate 2.0 has DPI stages in the CompX flash map: read them together with
+        // the level so the hover card and its mouse page show them while the mouse answers.
+        let dpi = if matches!(&reading, Some(Reading::Power(..))) && crate::drivers::openmouse::compx_flash::is_checked_hw((vid, pid)) {
+            colls.iter().find_map(|c| crate::drivers::openmouse::compx_flash::read_checked(c))
+        } else {
+            None
+        };
+        let (dpi, mouse) = match dpi {
+            Some((caps, dpi)) => (Some(dpi), Some(caps)),
+            None => (None, None),
+        };
         let base = DeviceStatus {
             key: key.clone(),
             name: name.into(),
@@ -235,6 +246,8 @@ pub fn poll(ctx: &mut PollContext) {
             via: if p.cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
             hw: Some((vid, pid)),
             grace_sec: 1800,
+            dpi,
+            mouse,
             ..Default::default()
         };
         match reading {

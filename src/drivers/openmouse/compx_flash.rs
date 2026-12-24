@@ -22,7 +22,7 @@
 use crate::device::{DpiState, MouseCaps};
 use crate::drivers::logitech_mouse::StageChange;
 use crate::drivers::openmouse::{FamilyDriver, HidIo, OpenMouseState, apply_stage_change, make_dpi_state};
-use crate::hid::HidColl;
+use crate::hid::{HidColl, HidDev};
 
 pub const FAMILY: &str = "compx-flash";
 const REPORT_CMD: u8 = 0x08;
@@ -392,6 +392,19 @@ fn read_dpi_state(io: &dyn HidIo, codec: DpiCodec) -> Option<DpiState> {
 /// `probe` tells them apart by cid/mid (1,10).
 pub fn is_checked_hw(hw: (u16, u16)) -> bool {
     hw.0 == 0x373B && matches!(hw.1, 0x11D9 | 0x11B6)
+}
+
+/// Reads the mouse settings (caps and DPI stages) of a checked model from its battery collection.
+/// Used by the CompX battery driver (`compx_extra`) so the ATK X1 Ultimate 2.0 shows them on the
+/// hover card and in its mouse page while it answers, without the unknown-devices switch.
+pub fn read_checked(coll: &HidColl) -> Option<(MouseCaps, DpiState)> {
+    if !is_checked_hw((coll.vid, coll.pid)) {
+        return None;
+    }
+    let dev = HidDev::open(coll).or_else(|| HidDev::open_feature_only(coll))?;
+    let io = crate::drivers::openmouse::RealHidIo(&dev);
+    let state = DRIVER.probe(coll, &io, &crate::hid::product_string(coll))?;
+    Some((state.caps, state.dpi?))
 }
 
 pub struct CompXFlashDriver;
