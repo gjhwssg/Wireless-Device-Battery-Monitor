@@ -387,6 +387,13 @@ fn read_dpi_state(io: &dyn HidIo, codec: DpiCodec) -> Option<DpiState> {
     make_dpi_state(&vals, active)
 }
 
+/// The ATK X1 Ultimate 2.0 on the 8K dongle-L and its cable: checked on hardware, so read even
+/// while *Try to read unknown devices* is off. The ids are shared with other ATK 8K mice, but
+/// `probe` tells them apart by cid/mid (1,10).
+pub fn is_checked_hw(hw: (u16, u16)) -> bool {
+    hw.0 == 0x373B && matches!(hw.1, 0x11D9 | 0x11B6)
+}
+
 pub struct CompXFlashDriver;
 pub static DRIVER: CompXFlashDriver = CompXFlashDriver;
 

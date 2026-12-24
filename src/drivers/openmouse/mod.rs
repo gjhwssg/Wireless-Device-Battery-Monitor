@@ -320,7 +320,10 @@ fn probe_hw(colls: &[HidColl], hw: (u16, u16)) -> Option<(&'static dyn FamilyDri
 /// mice (including wired models and wireless receivers not handled by existing battery drivers).
 pub fn poll(ctx: &mut PollContext) {
     // Not tested on hardware and they send commands to any mouse with a known id: opt-in only.
-    if families().is_empty() || !crate::drivers::autodetect::enabled() {
+    // The ATK X1 Ultimate 2.0 was checked on hardware, so its ids are read without the switch;
+    // every other family and id still needs *Try to read unknown devices*.
+    let all = crate::drivers::autodetect::enabled();
+    if families().is_empty() || !all && !ctx.colls.iter().any(|c| compx_flash::is_checked_hw((c.vid, c.pid))) {
         return;
     }
     let Ok(_io) = IO_LOCK.lock() else { return };
@@ -331,7 +334,9 @@ pub fn poll(ctx: &mut PollContext) {
     for status in &mut ctx.out {
         if let Some(hw) = status.hw {
             seen_hw.insert(hw);
-            if status.kind != DeviceKind::Mouse || status.mouse.is_some() || !status.connected || status.asleep || hw.0 == 0x046D || is_protected_hw(hw) {
+            if status.kind != DeviceKind::Mouse || status.mouse.is_some() || !status.connected || status.asleep || hw.0 == 0x046D || is_protected_hw(hw)
+                || (!all && !compx_flash::is_checked_hw(hw))
+            {
                 continue;
             }
             if let Some((driver, coll, state)) = probe_hw(&ctx.colls, hw) {
@@ -348,7 +353,7 @@ pub fn poll(ctx: &mut PollContext) {
     let mut candidate_hws: Vec<(u16, u16)> = Vec::new();
     for coll in &ctx.colls {
         let hw = (coll.vid, coll.pid);
-        if seen_hw.contains(&hw) || is_protected_hw(hw) || candidate_hws.contains(&hw) {
+        if seen_hw.contains(&hw) || is_protected_hw(hw) || candidate_hws.contains(&hw) || (!all && !compx_flash::is_checked_hw(hw)) {
             continue;
         }
         if families().iter().any(|f| f.matches(coll)) {
