@@ -3,6 +3,7 @@
 //! Covers the shared CompX flash ecosystem:
 //! - Pulsar CompX (0x3710 / 0x3554) & Pulsar Areson (0x25A7:0xFA7B/0xFA7C)
 //! - ATK (0x373B / 0x3554: F1 V2 Ultra Max, A9 Plus, X1 Pro Max) & VXE (R1 Pro Max, R1 SE+)
+//! - ATK X1 Ultimate 2.0 (0x373B:0x11D9 / 0x11B6, cid/mid 1,10; PAW3950 Ultra DPI codec of ATK HUB)
 //! - Scyrox (0x3554: V8S 0xF515/0xF517, V8/V6 0xF5F6/0xF5F7)
 //! - Zaopin (0x3554: Z1 PRO, Z2, Z2 mini, Z1 PRO MAX, Z2 MAX)
 //! - Teevolution (0x3554: Terra Pro 0xF520/0xF522/0xF523/0xF5BB)
@@ -30,6 +31,7 @@ const CMD_HANDSHAKE: u8 = 0x01;
 const CMD_BATTERY: u8 = 0x04;
 const CMD_WRITE_FLASH: u8 = 0x07;
 const CMD_READ_FLASH: u8 = 0x08;
+const CMD_CID_MID: u8 = 0x10;
 const CSUM_TARGET: u8 = 0x55;
 const HANDSHAKE_KEY: [u8; 8] = [0x4F, 0x4D, 0x53, 0x01, 0, 0, 0, 0];
 
@@ -42,6 +44,35 @@ const ADDR_SLEEP: u16 = 0xAD;
 
 const SLEEP_TIMEOUTS: &[u16] = &[30, 60, 120, 180, 300, 600, 900];
 
+/// How a 4-byte DPI stage triplet holds its value.
+///
+/// `Step50` is the plain CompX encoding, `(raw + 1) * 50`. `Paw3950Ultra` is what ATK HUB
+/// decodes for the PAW3950 Ultra (ATK X1 Ultimate 2.0): 10 DPI steps up to 10 000, 50 up to
+/// 30 000, and above that the value is doubled on top of the 50 step, with the high bits and
+/// the two switches in the third byte.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DpiCodec {
+    Step50,
+    Paw3950Ultra,
+}
+
+impl DpiCodec {
+    fn dpi_limits(self, dpi_max: u16) -> (u16, u16, u16) {
+        match self {
+            DpiCodec::Step50 => (50, dpi_max, 50),
+            DpiCodec::Paw3950Ultra => (10, dpi_max.min(42_000), 10),
+        }
+    }
+
+    /// The value to store for `dpi` on this codec (Paw3950Ultra rounds to its nearest step).
+    fn canonical(self, dpi: u16) -> u16 {
+        match self {
+            DpiCodec::Step50 => dpi,
+            DpiCodec::Paw3950Ultra => snap_paw_dpi(dpi),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct FlashModel {
     pub vid: u16,
@@ -52,11 +83,24 @@ pub struct FlashModel {
     pub max_poll: u16,
     pub needs_handshake: bool,
     pub has_sleep: bool,
+    pub codec: DpiCodec,
 }
 
 const fn m(vid: u16, pid: u16, name: &'static str, wireless: bool, dpi_max: u16, max_poll: u16, needs_handshake: bool, has_sleep: bool) -> FlashModel {
-    FlashModel { vid, pid, name, wireless, dpi_max, max_poll, needs_handshake, has_sleep }
+    FlashModel { vid, pid, name, wireless, dpi_max, max_poll, needs_handshake, has_sleep, codec: DpiCodec::Step50 }
 }
+
+const fn m_codec(vid: u16, pid: u16, name: &'static str, wireless: bool, dpi_max: u16, max_poll: u16, needs_handshake: bool, has_sleep: bool, codec: DpiCodec) -> FlashModel {
+    FlashModel { vid, pid, name, wireless, dpi_max, max_poll, needs_handshake, has_sleep, codec }
+}
+
+// ATK X1 Ultimate 2.0 (PAW3950 Ultra, 10-42 000 DPI) on the 8K dongle-L and its cable. The
+// dongle is shared with other ATK 8K mice (A9 Ultimate, F1 V2), so the model is taken from the
+// mouse's cid/mid (1,10) instead of the ids alone.
+const ATK_X1_ULTIMATE_2_0_DONGLE: FlashModel =
+    m_codec(0x373B, 0x11D9, "ATK X1 Ultimate 2.0", true, 42_000, 8000, false, true, DpiCodec::Paw3950Ultra);
+const ATK_X1_ULTIMATE_2_0_CABLE: FlashModel =
+    m_codec(0x373B, 0x11B6, "ATK X1 Ultimate 2.0", false, 42_000, 8000, false, true, DpiCodec::Paw3950Ultra);
 
 const KNOWN_MODELS: &[FlashModel] = &[
     // Scyrox (0x3554)
@@ -96,9 +140,13 @@ const KNOWN_MODELS: &[FlashModel] = &[
     m(0x25A7, 0xFA7C, "Pulsar X2 Wireless", true, 20_000, 1000, false, false),
 ];
 
-fn lookup_model(vid: u16, pid: u16, product_name: &str) -> Option<(String, bool, u16, u16, bool, bool)> {
+fn lookup_model(vid: u16, pid: u16, product_name: &str, io: &dyn HidIo) -> Option<(String, FlashModel)> {
     if let Some(km) = KNOWN_MODELS.iter().find(|x| x.vid == vid && x.pid == pid) {
-        return Some((km.name.into(), km.wireless, km.dpi_max, km.max_poll, km.needs_handshake, km.has_sleep));
+        return Some((km.name.into(), *km));
+    }
+    if matches!((vid, pid), (0x373B, 0x11D9 | 0x11B6)) && read_cid_mid(io) == Some((1, 10)) {
+        let model = if pid == 0x11D9 { ATK_X1_ULTIMATE_2_0_DONGLE } else { ATK_X1_ULTIMATE_2_0_CABLE };
+        return Some((model.name.into(), model));
     }
     // Generic CompX/ATK/Pulsar fallback on VIDs 0x3554, 0x373B, 0x3710 (for catalogued models like ATK F1/A9, Pulsar X2h/Tenz/X2F).
     // The same chips run keyboards: only a device that names itself a mouse or its receiver is
@@ -107,25 +155,27 @@ fn lookup_model(vid: u16, pid: u16, product_name: &str) -> Option<(String, bool,
     if lower.is_empty() || lower.contains("keyboard") || !["mouse", "dongle", "receiver"].iter().any(|w| lower.contains(w)) {
         return None;
     }
-    match vid {
+    let (name, wireless, dpi_max, max_poll) = match vid {
         0x3554 => {
             let name = if product_name.is_empty() { format!("CompX Mouse {pid:04X}") } else { product_name.to_owned() };
             let wireless = name.to_lowercase().contains("dongle") || name.to_lowercase().contains("receiver") || name.to_lowercase().contains("wireless");
             let max_poll = if name.contains("8K") || name.contains("8k") { 8000 } else if name.contains("4K") || name.contains("4k") { 4000 } else { 1000 };
-            Some((name, wireless, 30_000, max_poll, false, true))
+            (name, wireless, 30_000, max_poll)
         }
         0x373B if !matches!(pid, 0x1154 | 0x1155) => {
             let name = if product_name.is_empty() { format!("ATK Mouse {pid:04X}") } else { product_name.to_owned() };
             let wireless = !name.to_lowercase().contains("wired");
-            Some((name, wireless, 36_000, 8000, false, true))
+            (name, wireless, 36_000, 8000)
         }
         0x3710 if !matches!(pid, 0x3404 | 0x3409 | 0x3410 | 0x5402 | 0x5403 | 0x5405 | 0x5406 | 0x7401) => {
             let name = if product_name.is_empty() { format!("Pulsar Mouse {pid:04X}") } else { product_name.to_owned() };
             let wireless = !name.to_lowercase().contains("wired");
-            Some((name, wireless, 26_000, 4000, false, true))
+            (name, wireless, 26_000, 4000)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let model = FlashModel { vid, pid, name: "", wireless, dpi_max, max_poll, needs_handshake: false, has_sleep: true, codec: DpiCodec::Step50 };
+    Some((name, model))
 }
 
 pub fn packet_checksum(payload15: &[u8]) -> u8 {
@@ -193,6 +243,77 @@ pub fn encode_dpi_stage(dpi: u16) -> Option<[u8; 4]> {
     Some([lo, lo, hi, crc])
 }
 
+fn decode_paw_stage(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let (x_lo, y_lo, ex, crc) = (bytes[0], bytes[1], bytes[2], bytes[3]);
+    if CSUM_TARGET.wrapping_sub(x_lo.wrapping_add(y_lo).wrapping_add(ex)) != crc {
+        return None;
+    }
+    let raw = u32::from(x_lo) | (u32::from((ex & 0x0C) >> 2) << 8);
+    let mut value = if ex & 0x02 != 0 { raw * 50 + 10_050 } else { (raw + 1) * 10 };
+    if ex & 0x01 != 0 {
+        value *= 2;
+    }
+    (10..=42_000).contains(&value).then_some(value as u16)
+}
+
+fn encode_paw_stage(dpi: u16) -> Option<[u8; 4]> {
+    let v = i64::from(dpi);
+    let (base, flags) = if v < 10 {
+        return None;
+    } else if v <= 10_000 {
+        if v % 10 != 0 {
+            return None;
+        }
+        (v / 10 - 1, 0u8)
+    } else if v <= 30_000 {
+        if (v - 10_050) % 50 != 0 {
+            return None;
+        }
+        ((v - 10_050) / 50, 0x02u8 | 0x20)
+    } else if v <= 42_000 {
+        if v % 2 != 0 || (v / 2 - 10_050) % 50 != 0 {
+            return None;
+        }
+        ((v / 2 - 10_050) / 50, 0x01u8 | 0x02 | 0x10 | 0x20)
+    } else {
+        return None;
+    };
+    if !(0..=0x3FF).contains(&base) {
+        return None;
+    }
+    let raw = base as u32;
+    let lo = (raw & 0xFF) as u8;
+    let hi_bits = ((raw >> 8) & 0x03) as u8;
+    let ex = flags | (hi_bits << 2) | (hi_bits << 6);
+    let crc = CSUM_TARGET.wrapping_sub(lo.wrapping_add(lo).wrapping_add(ex));
+    Some([lo, lo, ex, crc])
+}
+
+/// The nearest value `encode_paw_stage` stores (10 steps below 10 000, 50 up to 30 000, 100 above).
+fn snap_paw_dpi(dpi: u16) -> u16 {
+    let v = i64::from(dpi);
+    let (base, step) = if v <= 10_000 { (0, 10) } else if v <= 30_000 { (10_050, 50) } else { (20_100, 100) };
+    let n = (v - base + step / 2).div_euclid(step);
+    (base + n * step).clamp(10, 42_000) as u16
+}
+
+fn decode_stage(bytes: &[u8], codec: DpiCodec) -> Option<u16> {
+    match codec {
+        DpiCodec::Step50 => decode_dpi_stage(bytes),
+        DpiCodec::Paw3950Ultra => decode_paw_stage(bytes),
+    }
+}
+
+fn encode_stage(dpi: u16, codec: DpiCodec) -> Option<[u8; 4]> {
+    match codec {
+        DpiCodec::Step50 => encode_dpi_stage(dpi),
+        DpiCodec::Paw3950Ultra => encode_paw_stage(dpi),
+    }
+}
+
 pub fn decode_polling_rate(encoded: u8) -> Option<u16> {
     match encoded {
         1 => Some(1000),
@@ -234,6 +355,12 @@ fn exchange(io: &dyn HidIo, pkt: &[u8; 17]) -> Option<Vec<u8>> {
     None
 }
 
+/// `GetMouseCIDMID` (cmd 0x10): the mouse answers its controller and module ids (cid, mid).
+fn read_cid_mid(io: &dyn HidIo) -> Option<(u8, u8)> {
+    let rep = exchange(io, &build_packet(CMD_CID_MID, 0, &[]))?;
+    (rep[1] == 0 && rep[4] >= 2 && rep[5] != 0).then(|| (rep[5], rep[6]))
+}
+
 fn read_flash(io: &dyn HidIo, addr: u16, len: u8) -> Option<Vec<u8>> {
     let pkt = build_read_flash(addr, len);
     let rep = exchange(io, &pkt)?;
@@ -248,14 +375,14 @@ fn write_flash(io: &dyn HidIo, addr: u16, data: &[u8]) -> bool {
     exchange(io, &pkt).is_some_and(|r| r[1] == 0)
 }
 
-fn read_dpi_state(io: &dyn HidIo) -> Option<DpiState> {
+fn read_dpi_state(io: &dyn HidIo, codec: DpiCodec) -> Option<DpiState> {
     let hdr = read_flash(io, 0x00, 10)?;
     let count = usize::from(unpack_scalar(hdr[2], hdr[3])?).clamp(1, 5);
     let active = usize::from(unpack_scalar(hdr[4], hdr[5])?);
     let mut vals = Vec::with_capacity(count);
     for i in 0..count {
         let raw = read_flash(io, ADDR_DPI_STAGES + (i as u16) * 4, 4)?;
-        vals.push(decode_dpi_stage(&raw)?);
+        vals.push(decode_stage(&raw, codec)?);
     }
     make_dpi_state(&vals, active)
 }
@@ -275,71 +402,80 @@ impl FamilyDriver for CompXFlashDriver {
     }
 
     fn probe(&self, coll: &HidColl, io: &dyn HidIo, product_name: &str) -> Option<OpenMouseState> {
-        let (model, wireless, dpi_max, max_poll, needs_hs, has_sleep) = lookup_model(coll.vid, coll.pid, product_name)?;
-        if needs_hs {
+        let (model, m) = lookup_model(coll.vid, coll.pid, product_name, io)?;
+        if m.needs_handshake {
             let hs = build_packet(CMD_HANDSHAKE, 0, &HANDSHAKE_KEY);
             let _ = exchange(io, &hs);
         }
-        let dpi = read_dpi_state(io)?;
+        let dpi = read_dpi_state(io, m.codec)?;
         let battery = exchange(io, &build_packet(CMD_BATTERY, 0, &[])).and_then(|r| {
             if r[1] == 0 && r[5] <= 100 { Some((i32::from(r[5]), r[6] != 0)) } else { None }
         });
-        let rates: Vec<u16> = [125, 250, 500, 1000, 2000, 4000, 8000].into_iter().filter(|&r| r <= max_poll).collect();
+        let rates: Vec<u16> = [125, 250, 500, 1000, 2000, 4000, 8000].into_iter().filter(|&r| r <= m.max_poll).collect();
+        let (dpi_min, dpi_hi, dpi_step) = m.codec.dpi_limits(m.dpi_max);
         let caps = MouseCaps {
             family: FAMILY.into(),
             model,
-            connection: if wireless { "2.4 GHz receiver" } else { "USB cable" }.into(),
-            dpi: Some((50, dpi_max, 50)),
+            connection: if m.wireless { "2.4 GHz receiver" } else { "USB cable" }.into(),
+            dpi: Some((dpi_min, dpi_hi, dpi_step)),
             dpi_writable: true,
             polling_rates: rates,
             polling_writable: true,
             host_control: None,
             dpi_stages_max: 5,
             lift_off_levels: vec![1, 3], // 1 mm / 2 mm
-            auto_sleep_timeouts: if wireless && has_sleep { SLEEP_TIMEOUTS.to_vec() } else { Vec::new() },
+            auto_sleep_timeouts: if m.wireless && m.has_sleep { SLEEP_TIMEOUTS.to_vec() } else { Vec::new() },
             low_battery_thresholds: Vec::new(),
         };
         Some(OpenMouseState { caps, dpi: Some(dpi), battery })
     }
 
     fn change_dpi(&self, coll: &HidColl, io: &dyn HidIo, change: StageChange) -> Option<DpiState> {
-        let (_, _, dpi_max, _, _, _) = lookup_model(coll.vid, coll.pid, &crate::hid::product_string(coll))?;
-        let cur = read_dpi_state(io)?;
+        let (_, m) = lookup_model(coll.vid, coll.pid, &crate::hid::product_string(coll), io)?;
+        let cur = read_dpi_state(io, m.codec)?;
+        let (min, max, step) = m.codec.dpi_limits(m.dpi_max);
+        let change = match change {
+            StageChange::Set { slot, dpi } => StageChange::Set { slot, dpi: m.codec.canonical(dpi) },
+            StageChange::Add(dpi) => StageChange::Add(m.codec.canonical(dpi)),
+            other => other,
+        };
         let mut vals: Vec<u16> = cur.stages.iter().map(|s| s.1).collect();
         let mut active = cur.active;
-        if !apply_stage_change(&mut vals, &mut active, change, 50, dpi_max, 50, 5) {
+        if !apply_stage_change(&mut vals, &mut active, change, min, max, step, 5) {
             return None;
         }
+        // Encode everything first: a value the codec cannot hold must not leave a half-written table.
+        let encodings: Vec<[u8; 4]> = vals.iter().map(|&dpi| encode_stage(dpi, m.codec)).collect::<Option<_>>()?;
         // Only what changes: a mouse with more stages than the five shown here keeps its count.
         if (vals.len() != cur.stages.len() && !write_flash(io, ADDR_STAGE_COUNT, &scalar_pair(vals.len() as u8)))
             || (active != cur.active && !write_flash(io, ADDR_ACTIVE_STAGE, &scalar_pair(active as u8)))
         {
             return None;
         }
-        for (i, &dpi) in vals.iter().enumerate() {
-            let enc = encode_dpi_stage(dpi)?;
-            if !write_flash(io, ADDR_DPI_STAGES + (i as u16) * 4, &enc) {
+        for (i, enc) in encodings.iter().enumerate() {
+            if !write_flash(io, ADDR_DPI_STAGES + (i as u16) * 4, enc) {
                 return None;
             }
         }
-        read_dpi_state(io).filter(|s| s.stages.len() == vals.len())
+        read_dpi_state(io, m.codec).filter(|s| s.stages.len() == vals.len())
     }
 
-    fn select_dpi_stage(&self, _coll: &HidColl, io: &dyn HidIo, slot: usize) -> Option<DpiState> {
-        let cur = read_dpi_state(io)?;
+    fn select_dpi_stage(&self, coll: &HidColl, io: &dyn HidIo, slot: usize) -> Option<DpiState> {
+        let (_, m) = lookup_model(coll.vid, coll.pid, &crate::hid::product_string(coll), io)?;
+        let cur = read_dpi_state(io, m.codec)?;
         if slot >= cur.stages.len() {
             return None;
         }
         if !write_flash(io, ADDR_ACTIVE_STAGE, &scalar_pair(slot as u8)) {
             return None;
         }
-        read_dpi_state(io).filter(|s| s.active == slot)
+        read_dpi_state(io, m.codec).filter(|s| s.active == slot)
     }
 
     fn polling_rate(&self, coll: &HidColl, io: &dyn HidIo, requested: Option<u16>) -> Option<u16> {
-        let (_, _, _, max_poll, _, _) = lookup_model(coll.vid, coll.pid, &crate::hid::product_string(coll))?;
+        let (_, m) = lookup_model(coll.vid, coll.pid, &crate::hid::product_string(coll), io)?;
         if let Some(hz) = requested {
-            if hz > max_poll {
+            if hz > m.max_poll {
                 return None;
             }
             let code = encode_polling_rate(hz)?;
@@ -397,11 +533,12 @@ mod tests {
 
     #[test]
     fn compx_fallback_only_for_devices_that_name_themselves_mice() {
-        assert!(lookup_model(0x3554, 0xF5FF, "Gaming Keyboard").is_none());
-        assert!(lookup_model(0x3554, 0xF5FF, "").is_none());
-        assert!(lookup_model(0x373B, 0x2000, "ATK RS7 Keyboard").is_none());
-        assert!(lookup_model(0x3554, 0xF5FF, "2.4G Mouse Dongle").is_some());
-        assert!(lookup_model(0x3710, 0x5410, "Pulsar X2 Mouse").is_some());
+        let io = MockHid::new();
+        assert!(lookup_model(0x3554, 0xF5FF, "Gaming Keyboard", &io).is_none());
+        assert!(lookup_model(0x3554, 0xF5FF, "", &io).is_none());
+        assert!(lookup_model(0x373B, 0x2000, "ATK RS7 Keyboard", &io).is_none());
+        assert!(lookup_model(0x3554, 0xF5FF, "2.4G Mouse Dongle", &io).is_some());
+        assert!(lookup_model(0x3710, 0x5410, "Pulsar X2 Mouse", &io).is_some());
     }
 
     /// Real hardware capture bytes from `captures/lamzu-maya/receiver-4k-read.json`
@@ -487,5 +624,82 @@ mod tests {
         assert_eq!(DRIVER.auto_sleep(&c, &io, Some(300)), Some(300));
         let added = DRIVER.change_dpi(&c, &io, StageChange::Add(3200)).unwrap();
         assert_eq!(added.stages, vec![(1, 800), (2, 1600), (3, 3200)]);
+    }
+
+    /// Frames measured on the ATK X1 Ultimate 2.0 (373B:11D9, cid/mid 1,10): 800 -> 4F 4F 00 B7,
+    /// 1600 -> 9F 9F 00 17, 3000 -> 2B 2B 44 BB, 3200 -> 3F 3F 44 93.
+    #[test]
+    fn atk_x1_ultimate_2_0_dpi_codec_matches_measured_frames() {
+        assert_eq!(decode_paw_stage(&[0x4F, 0x4F, 0x00, 0xB7]), Some(800));
+        assert_eq!(decode_paw_stage(&[0x9F, 0x9F, 0x00, 0x17]), Some(1600));
+        assert_eq!(decode_paw_stage(&[0x2B, 0x2B, 0x44, 0xBB]), Some(3000));
+        assert_eq!(decode_paw_stage(&[0x3F, 0x3F, 0x44, 0x93]), Some(3200));
+        for dpi in [10, 100, 800, 1600, 3200, 10_000, 10_050, 20_100, 30_000, 30_100, 42_000] {
+            assert_eq!(decode_paw_stage(&encode_paw_stage(dpi).unwrap()), Some(dpi), "{dpi}");
+        }
+        for dpi in [0, 5, 15, 10_005, 16_085, 30_050, 42_010] {
+            assert_eq!(encode_paw_stage(dpi), None, "{dpi}");
+        }
+        assert_eq!(snap_paw_dpi(16_085), 16_100);
+        assert_eq!(snap_paw_dpi(10_040), 10_050);
+        assert_eq!(snap_paw_dpi(11), 10);
+        assert_eq!(DpiCodec::Paw3950Ultra.dpi_limits(42_000), (10, 42_000, 10));
+    }
+
+    #[test]
+    fn atk_x1_ultimate_2_0_probe_and_change_by_cid_mid() {
+        let flash = Rc::new(RefCell::new(vec![0u8; 256]));
+        {
+            let mut f = flash.borrow_mut();
+            f[0..2].copy_from_slice(&scalar_pair(0x40)); // 8000 Hz
+            f[2..4].copy_from_slice(&scalar_pair(2)); // 2 stages
+            f[4..6].copy_from_slice(&scalar_pair(1)); // second active
+            f[0x0C..0x10].copy_from_slice(&encode_paw_stage(800).unwrap());
+            f[0x10..0x14].copy_from_slice(&encode_paw_stage(1600).unwrap());
+        }
+        let flash_c = Rc::clone(&flash);
+        let io = MockHid::new().on_feature(move |req, q| {
+            let mut f = flash_c.borrow_mut();
+            let cmd = req[1];
+            let addr = usize::from(u16::from_be_bytes([req[3], req[4]]));
+            let len = usize::from(req[5]);
+            let mut r = vec![0u8; 17];
+            r[0] = REPORT_RESP;
+            r[1] = cmd;
+            r[4] = (addr & 0xFF) as u8;
+            r[5] = len as u8;
+            match cmd {
+                CMD_READ_FLASH => r[6..6 + len].copy_from_slice(&f[addr..addr + len]),
+                CMD_WRITE_FLASH => f[addr..addr + len].copy_from_slice(&req[6..6 + len]),
+                CMD_CID_MID => {
+                    r[5] = 3;
+                    r[6] = 1;
+                    r[7] = 10;
+                }
+                CMD_BATTERY => {
+                    r[6] = 65;
+                    r[7] = 0;
+                }
+                _ => {}
+            }
+            q.push_back(r);
+        });
+        let c = coll(0x373B, 0x11D9, 0xFF02, 2, 17, 17, 17);
+        assert!(DRIVER.matches(&c));
+        let st = DRIVER.probe(&c, &io, "Wireless mouse 8k dongle-L").unwrap();
+        assert_eq!(st.caps.model, "ATK X1 Ultimate 2.0");
+        assert_eq!(st.caps.connection, "2.4 GHz receiver");
+        assert_eq!(st.caps.dpi, Some((10, 42_000, 10)));
+        assert_eq!(st.battery, Some((65, false)));
+        let dpi = st.dpi.unwrap();
+        assert_eq!(dpi.stages, vec![(1, 800), (2, 1600)]);
+        assert_eq!(dpi.active, 1);
+
+        // 16080 passes the 10-step limits and is stored as the nearest PAW3950 Ultra step (16100).
+        let changed = DRIVER.change_dpi(&c, &io, StageChange::Set { slot: 0, dpi: 16_080 }).unwrap();
+        assert_eq!(changed.stages, vec![(1, 16_100), (2, 1600)]);
+        assert_eq!(DRIVER.change_dpi(&c, &io, StageChange::Add(42_000)).unwrap().stages.len(), 3);
+        assert_eq!(DRIVER.select_dpi_stage(&c, &io, 0).unwrap().active, 0);
+        assert_eq!(DRIVER.polling_rate(&c, &io, Some(8000)), Some(8000));
     }
 }

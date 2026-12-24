@@ -142,7 +142,7 @@ Your warning levels, device names, options and battery history are kept either w
   - **Microphone:** a click mutes and unmutes it.
   - **Your own:** an add-on is a small program in any language that tells BatteryHub what to show. The guide is [docs/ADDONS.md](docs/ADDONS.md). Unofficial add-ons are not checked by BatteryHub: use only those you trust.
 - **Widgets anywhere:** drag a widget off the taskbar onto the desktop, join several into one, lock them, show them on every monitor or hide them in full screen. Drag one back to the taskbar to return it.
-- **Mouse settings** in the device's window, for mice whose protocol is known: DPI stages, polling rate, lift-off distance, auto sleep and the low battery threshold. Only what the mouse offers on its current connection is shown, and a value counts as changed once the mouse confirms it. Most models were not tried on hardware here.
+- **Mouse settings** in the device's window, for mice whose protocol is known: DPI stages, polling rate, lift-off distance, auto sleep and the low battery threshold. Only what the mouse offers on its current connection is shown, and a value counts as changed once the mouse confirms it. Most models were not tried on hardware here; the ATK X1 Ultimate 2.0 was (its PAW3950 Ultra DPI stages, 10-42 000 in the steps the sensor keeps).
 - **Keyboard settings:** key mapping and lighting on a PMO Wave 75 (over USB with its VIA firmware) and the MCHOSE G75 PRO V2.
 - **Sony headphones:** noise cancelling, ambient sound or off, from the device's window.
 - **Tests** for a mouse, a keyboard and a gamepad: buttons, scrolling, chatter, polling rate, stick drift. Input is read only while the window is in front.
