@@ -33,7 +33,8 @@
 //!   cmd 03   reply [6] = 1 when the mouse is linked to the receiver, 0 when it is not
 //!   cmd 04   reply [6] = level 0..100, [7] = 1 on USB power (charging), [8..9] = mV (big endian)
 //!
-//! Only these two commands are sent (read-only; no pairing, DPI or firmware command). Our own request
+//! Only these two commands and, for the ATK X1 Ultimate 2.0, the CompX flash reads of its DPI
+//! stages are sent (read-only; no pairing or firmware command). Our own request
 //! read back is not a reply. A receiver whose mouse is off, asleep or out of range is shown as
 //! disconnected.
 use std::collections::HashMap;
@@ -228,6 +229,17 @@ pub fn poll(ctx: &mut PollContext) {
                 m.remove(&(vid, pid));
             }
         }
+        // The ATK X1 Ultimate 2.0 keeps DPI in the CompX flash map: read it with the level so the
+        // hover card and the Configure page show it while the mouse answers.
+        let dpi = if matches!(&reading, Some(Reading::Power(..))) && matches!((vid, pid), (0x373B, 0x11D9 | 0x11B6)) {
+            colls.iter().find_map(|c| crate::drivers::openmouse::compx_flash::read_checked(c))
+        } else {
+            None
+        };
+        let (dpi, mouse) = match dpi {
+            Some((caps, dpi)) => (Some(dpi), Some(caps)),
+            None => (None, None),
+        };
         let base = DeviceStatus {
             key: key.clone(),
             name: name.into(),
@@ -235,6 +247,8 @@ pub fn poll(ctx: &mut PollContext) {
             via: if p.cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
             hw: Some((vid, pid)),
             grace_sec: 1800,
+            dpi,
+            mouse,
             ..Default::default()
         };
         match reading {
